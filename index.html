@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Simulador Cirugía Regenerativa - Bioimpresión 3D</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>Simulador: Cirugía regenerativa de cabeza de fémur / fémur</h1>
+    <p class="muted">Demo interactiva — carga tus STL, simula deposición capa a capa, cambia bio‑tinta y exporta anotaciones.</p>
+  </header>
+
+  <main class="layout">
+    <section class="viewer-card">
+      <div id="viewer" class="viewer"></div>
+      <div class="timeline" id="timeline">
+        <div id="phaseLabel">Fase: Preparación</div>
+        <div class="progress"><div id="progressBar"></div></div>
+      </div>
+    </section>
+
+    <aside class="controls-card">
+      <h2>Controles</h2>
+      <label>Subir STL — Fémur</label>
+      <input type="file" id="fileFemur" accept=".stl" />
+      <label>Subir STL — Cap de Fèmur (opcional)</label>
+      <input type="file" id="fileCap" accept=".stl" />
+      <label>Subir STL — Prótesis (opcional)</label>
+      <input type="file" id="fileProtesi" accept=".stl" />
+
+      <div class="row">
+        <label>Capas totales (simulación): <span id="layersCountLabel">20</span></label>
+        <input id="layersRange" type="range" min="1" max="120" value="20" />
+      </div>
+
+      <div class="row">
+        <button id="prevBtn">◀ Anterior capa</button>
+        <button id="nextBtn">Siguiente capa ▶</button>
+      </div>
+
+      <div class="row">
+        <button id="autoBtn">▶ Reproducción automática</button>
+        <button id="resetBtn">⤺ Reset</button>
+      </div>
+
+      <label>Tipo de bio‑tinta</label>
+      <select id="bioSelect">
+        <option value="#ff7b7b">Óssea</option>
+        <option value="#7bff9a">Cartílag</option>
+        <option value="#8ac4ff">Vascular</option>
+      </select>
+
+      <label>Anotacions / Observacions</label>
+      <textarea id="notes" rows="6" placeholder="Escriu aquí les teves anotacions..."></textarea>
+      <div class="row">
+        <button id="exportNotes">Exportar anotacions (JSON)</button>
+        <button id="downloadScene">Descargar escena (snapshot)</button>
+      </div>
+
+      <div class="small muted">
+        <p>Notes:</p>
+        <ul>
+          <li>Pots carregar els teus fitxers STL; la simulació crearà capes visibles per a cada model.</li>
+          <li>Si no tens STL, prova cargant qualsevol model 3D en format .stl.</li>
+        </ul>
+      </div>
+    </aside>
+  </main>
+
+  <footer>
+    <small>Projecte educatiu — simulador. No és una eina clínica.</small>
+  </footer>
+
+<script type="module">
+// Imports from unpkg (ES modules)
+import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+import { STLLoader } from 'https://unpkg.com/three@0.160.0/examples/jsm/loaders/STLLoader.js';
+import { OrbitControls } from 'https://unpkg.com/three@0.160.0/examples/jsm/controls/OrbitControls.js';
+
+let scene, camera, renderer, controls;
+let originalModels = []; // {mesh, name, demo}
+let layerClones = []; // clones with userData.layerIndex
+let totalLayers = parseInt(document.getElementById('layersRange').value, 10);
+let currentLayer = 0;
+let autoplay = false;
+let autoplayInterval = null;
+const phaseTexts = [
+  'Preparació de la bio‑tinta',
+  'Aplicació capa a capa (inici)',
+  'Aplicació capa a capa (mitjà)',
+  'Reconstrucció cap de fèmur',
+  'Consolidació final'
+];
+
+init();
+animate();
+
+function init(){
+  const container = document.getElementById('viewer');
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0xf6f8fa);
+
+  const aspect = Math.max(1, container.clientWidth / container.clientHeight);
+  camera = new THREE.PerspectiveCamera(45, aspect, 0.1, 1000);
+  camera.position.set(0, 1.2, 3);
+
+  renderer = new THREE.WebGLRenderer({antialias:true, preserveDrawingBuffer:true});
+  renderer.setSize(container.clientWidth, container.clientHeight);
+  container.appendChild(renderer.domElement);
+
+  // Lights
+  const hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 0.6);
+  hemi.position.set(0, 20, 0);
+  scene.add(hemi);
+  const dir = new THREE.DirectionalLight(0xffffff, 0.8);
+  dir.position.set(3,10,5);
+  scene.add(dir);
+
+  // ground grid
+  const grid = new THREE.GridHelper(10, 40, 0xdddddd, 0xeeeeee);
+  scene.add(grid);
+
+  // Orbit controls
+  controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+
+  window.addEventListener('resize', onWindowResize);
+
+  // UI events
+  document.getElementById('fileFemur').addEventListener('change', handleFileLoad);
+  document.getElementById('fileCap').addEventListener('change', handleFileLoad);
+  document.getElementById('fileProtesi').addEventListener('change', handleFileLoad);
+  document.getElementById('layersRange').addEventListener('input', (e)=>{
+    totalLayers = parseInt(e.target.value,10);
+    document.getElementById('layersCountLabel').innerText = totalLayers;
+    rebuildLayers();
+  });
+  document.getElementById('nextBtn').addEventListener('click', ()=>{ showLayer(currentLayer+1); });
+  document.getElementById('prevBtn').addEventListener('click', ()=>{ showLayer(currentLayer-1); });
+  document.getElementById('autoBtn').addEventListener('click', toggleAuto);
+  document.getElementById('resetBtn').addEventListener('click', resetScene);
+  document.getElementById('bioSelect').addEventListener('change', (e)=>{ setBioColor(e.target.value); });
+  document.getElementById('exportNotes').addEventListener('click', exportNotes);
+  document.getElementById('downloadScene').addEventListener('click', snapshot);
+  document.getElementById('playPhaseBtn').addEventListener('click', playPhaseSequence);
+
+  // load sample models shipped with the project
+  loadSampleModels();
+
+}
+
+function loadSampleModels(){
+  // attempt to load example STLs from /models; if missing, demo geometry will serve
+  const loader = new STLLoader();
+  const sampleList = [
+    {path:'/models/femur_sample.stl', name:'Femur'},
+    {path:'/models/cap_femur_sample.stl', name:'Cap de Fèmur'},
+    {path:'/models/protesi_sample.stl', name:'Pròtesi'}
+  ];
+  let loaded = 0;
+  sampleList.forEach(s=>{
+    fetch(s.path).then(resp=>{
+      if(!resp.ok) throw new Error('no file');
+      return resp.arrayBuffer();
+    }).then(buf=>{
+      const geom = loader.parse(buf);
+      geom.computeVertexNormals();
+      const mat = new THREE.MeshPhongMaterial({color:0x999999});
+      const mesh = new THREE.Mesh(geom, mat);
+      normalizeMesh(mesh);
+      scene.add(mesh);
+      originalModels.push({mesh, name:s.name, demo:false});
+    }).catch(err=>{
+      // ignore, will create demo
+    }).finally(()=>{
+      loaded++;
+      if(loaded===sampleList.length) {
+        if(originalModels.length===0) createDemoModels();
+        rebuildLayers();
+      }
+    });
+  });
+
+  // if fetches are fast, set timeout fallback
+  setTimeout(()=>{
+    if(originalModels.length===0){
+      createDemoModels();
+      rebuildLayers();
+    }
+  }, 600);
+}
+
+function createDemoModels(){
+  // femur shaft
+  const mat = new THREE.MeshPhongMaterial({color:0xcccccc});
+  const cyl = new THREE.CylinderGeometry(0.08,0.12,1.0,18);
+  const shaft = new THREE.Mesh(cyl, mat);
+  shaft.rotation.z = Math.PI/2;
+  shaft.position.set(0,0.4,0);
+  shaft.name='Femur';
+  scene.add(shaft);
+  originalModels.push({mesh:shaft, name:'Femur', demo:true});
+
+  // head
+  const sphere = new THREE.SphereGeometry(0.16,24,24);
+  const head = new THREE.Mesh(sphere, mat);
+  head.position.set(0.52,0.5,0);
+  head.name='Cap de Fèmur';
+  scene.add(head);
+  originalModels.push({mesh:head, name:'Cap de Fèmur', demo:true});
+
+  // prosthesis small plate
+  const box = new THREE.BoxGeometry(0.18,0.06,0.3);
+  const plate = new THREE.Mesh(box, mat);
+  plate.position.set(-0.4,0.45,0);
+  plate.rotation.z = Math.PI/10;
+  plate.name='Pròtesi';
+  scene.add(plate);
+  originalModels.push({mesh:plate, name:'Pròtesi', demo:true});
+}
+
+function normalizeMesh(mesh){
+  // center and scale to reasonable size
+  const box = new THREE.Box3().setFromObject(mesh);
+  const size = new THREE.Vector3();
+  box.getSize(size);
+  const maxDim = Math.max(size.x,size.y,size.z);
+  if(maxDim>1.6){
+    const scale = 1.6 / maxDim;
+    mesh.scale.multiplyScalar(scale);
+  }
+  // center
+  const center = box.getCenter(new THREE.Vector3());
+  mesh.geometry.translate(-center.x, -center.y, -center.z);
+  mesh.position.set(0,0.2,0);
+  mesh.rotation.x = -Math.PI/2; // typical STL orientation
+}
+
+function rebuildLayers(){
+  // remove existing layer clones
+  for(let i=scene.children.length-1;i>=0;i--){
+    const c = scene.children[i];
+    if(c.userData && c.userData.isLayer) scene.remove(c);
+  }
+  layerClones = [];
+  // for each original model create clones per layer
+  originalModels.forEach(orig=>{
+    const geom = orig.mesh.geometry ? orig.mesh.geometry : new THREE.BoxGeometry(0.1,0.1,0.1);
+    for(let i=0;i<totalLayers;i++){
+      const mat = new THREE.MeshPhongMaterial({color: getBioColorHex(), transparent:true, opacity: 0});
+      const clone = new THREE.Mesh(geom.clone(), mat);
+      clone.rotation.copy(orig.mesh.rotation);
+      clone.position.copy(orig.mesh.position);
+      clone.scale.copy(orig.mesh.scale);
+      clone.position.y += i * 0.006; // small offset for layers
+      clone.userData = {isLayer:true, layerIndex:i, modelName:orig.name};
+      scene.add(clone);
+      layerClones.push(clone);
+    }
+  });
+  // reset layer
+  currentLayer = 0;
+  showLayer(0, true);
+}
+
+function getBioColorHex(){ return document.getElementById('bioSelect').value || '#ff7b7b'; }
+
+// smooth interpolate a layer's opacity from 0 to target over duration (ms)
+function animateLayerAppearance(layerObj, duration=400){
+  return new Promise(resolve=>{
+    const mat = layerObj.material;
+    const start = performance.now();
+    const from = mat.opacity;
+    const to = Math.min(0.85, ((layerObj.userData.layerIndex+1)/totalLayers) * 0.9);
+    function step(t){
+      const p = Math.min(1, (t - start)/duration);
+      mat.opacity = from + (to - from) * p;
+      mat.needsUpdate = true;
+      if(p<1) requestAnimationFrame(step);
+      else resolve();
+    }
+    requestAnimationFrame(step);
+  });
+}
+
+// showLayer sets visibility/opacities for layers <= idx
+async function showLayer(idx, instant=false){
+  if(idx<0) idx=0;
+  if(idx>=totalLayers) idx=totalLayers-1;
+  currentLayer = idx;
+  // for each layer clone set opacity accordingly
+  const ops = [];
+  layerClones.forEach(cl=>{
+    if(cl.userData.layerIndex <= currentLayer){
+      // animate to visible
+      if(instant) { cl.material.opacity = Math.min(0.85, ((cl.userData.layerIndex+1)/totalLayers) * 0.9); cl.visible=true; }
+      else { cl.visible=true; ops.push(animateLayerAppearance(cl, 350)); }
+    } else {
+      // hide by animating opacity to 0
+      if(instant) { cl.material.opacity = 0; cl.visible=false; }
+      else {
+        // smooth hide
+        const mat = cl.material;
+        const start = performance.now();
+        const from = mat.opacity;
+        const dur = 250;
+        function step(t){
+          const p = Math.min(1, (t - start)/dur);
+          mat.opacity = from * (1 - p);
+          mat.needsUpdate = true;
+          if(p<1) requestAnimationFrame(step);
+          else { cl.visible=false; }
+        }
+        requestAnimationFrame(step);
+      }
+    }
+  });
+  // wait all animations
+  await Promise.all(ops);
+  updateUI();
+}
+
+function updateUI(){
+  document.getElementById('progressBar').style.width = ((currentLayer+1)/totalLayers*100) + '%';
+  const phaseIndex = Math.floor((currentLayer/totalLayers) * phaseTexts.length);
+  document.getElementById('phaseLabel').innerText = 'Fase: ' + phaseTexts[Math.min(phaseIndex, phaseTexts.length-1)];
+  document.getElementById('layersCountLabel').innerText = totalLayers;
+}
+
+function toggleAuto(){
+  autoplay = !autoplay;
+  const btn = document.getElementById('autoBtn');
+  btn.innerText = autoplay ? '⏸ Atura Auto' : '▶ Reprodueix Auto';
+  if(autoplay){
+    autoplayInterval = setInterval(()=>{
+      if(currentLayer < totalLayers-1) showLayer(currentLayer+1);
+      else { clearInterval(autoplayInterval); autoplay=false; btn.innerText='▶ Reprodueix Auto'; }
+    }, 500);
+  } else {
+    clearInterval(autoplayInterval);
+  }
+}
+
+function resetScene(){
+  showLayer(0);
+}
+
+function exportNotes(){
+  const notes = document.getElementById('notes').value;
+  const data = { notes, timestamp: new Date().toISOString(), totalLayers, currentLayer };
+  const blob = new Blob([JSON.stringify(data,null,2)], {type:'application/json'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = 'anotacions_simulacio.json'; a.click();
+  URL.revokeObjectURL(url);
+}
+
+function snapshot(){
+  renderer.render(scene, camera);
+  const dataURL = renderer.domElement.toDataURL('image/png');
+  const a = document.createElement('a');
+  a.href = dataURL; a.download = 'snapshot_simulacio.png'; a.click();
+}
+
+function handleFileLoad(evt){
+  const file = evt.target.files[0];
+  if(!file) return;
+  const reader = new FileReader();
+  const nameMap = {'fileFemur':'Femur','fileCap':'Cap de Fèmur','fileProtesi':'Pròtesi'};
+  const modelName = nameMap[evt.target.id] || 'Model';
+  reader.addEventListener('load', function(event){
+    try{
+      const contents = event.target.result;
+      const loader = new STLLoader();
+      const geom = loader.parse(contents);
+      geom.computeVertexNormals();
+      const mat = new THREE.MeshPhongMaterial({color:0x999999});
+      const mesh = new THREE.Mesh(geom, mat);
+      normalizeMesh(mesh);
+      scene.add(mesh);
+      originalModels.push({mesh, name:modelName, demo:false});
+      rebuildLayers();
+    }catch(err){
+      alert('Error llegint STL: '+err.message);
+    }
+  });
+  reader.readAsArrayBuffer(file);
+}
+
+function setBioColor(hex){
+  // update color of existing layer materials
+  layerClones.forEach(cl=>{
+    cl.material.color.set(hex);
+  });
+}
+
+function playPhaseSequence(){
+  // play the phases visually: advance to quarter points
+  const steps = [Math.floor(totalLayers*0.15), Math.floor(totalLayers*0.45), Math.floor(totalLayers*0.75), totalLayers-1];
+  let i=0;
+  const seq = setInterval(()=>{
+    showLayer(steps[i]);
+    i++;
+    if(i>=steps.length) { clearInterval(seq); }
+  }, 900);
+}
+
+function onWindowResize(){
+  const container = document.getElementById('viewer');
+  camera.aspect = Math.max(1, container.clientWidth / container.clientHeight);
+  camera.updateProjectionMatrix();
+  renderer.setSize(container.clientWidth, container.clientHeight);
+}
+
+function animate(){
+  requestAnimationFrame(animate);
+  controls.update();
+  renderer.render(scene, camera);
+}
+</script>
+
+</body>
+</html>
